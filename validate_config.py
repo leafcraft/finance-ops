@@ -14,7 +14,7 @@ Catches, with file/line context where possible:
   4. yields ↔ prompt contract mismatches on LLM agents — the SDK
      refuses to boot when the prompt's JSON keys have NO overlap with
      the declared yields (the "Hello!" silent-fallback class)
-  5. timeout fallback messages that match none of the gate's routes
+  5. timeout fallbacks that match none of the gate's routes
   6. one wake_up per agent + 5-field cron shape
   7. module reconciliation — a *_agent.py that matches no agent (silent
      dead code), and an external agent with no shaper bound
@@ -75,17 +75,45 @@ def is_human(a: dict) -> bool:
     return a.get("agent_type") == "human" or bool(a.get("is_human_powered"))
 
 
-def cond_fires_for_message(cond: str, message: str) -> bool:
-    def atom(expr: str) -> bool:
-        m = re.match(r"\s*calling_agent_response\.(\w+)\s*([!=]=)\s*'([^']*)'\s*$", expr)
-        if not m:
-            return False
-        field, op, val = m.groups()
-        if field != "human_message":
-            return False
-        return (message == val) if op == "==" else (message != val)
-    return any(all(atom(x) for x in part.split(" and "))
-               for part in cond.split(" or "))
+def cond_fires_for_values(cond: str, values: dict) -> bool:
+    """Would `cond` route a reply whose fields are `values`? Handles the
+    and / or / not / == / != / < / > shapes conditions use. A field the
+    reply does not carry never matches."""
+    import ast
+    import operator
+    ops = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt,
+           ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
+    missing = object()
+
+    def val(node):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
+                and node.value.id == "calling_agent_response":
+            return values.get(node.attr, missing)
+        return ast.literal_eval(node)
+
+    def ev(node) -> bool:
+        if isinstance(node, ast.BoolOp):
+            parts = [ev(v) for v in node.values]
+            return all(parts) if isinstance(node.op, ast.And) else any(parts)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return not ev(node.operand)
+        if isinstance(node, ast.Compare) and len(node.ops) == 1:
+            left, right = val(node.left), val(node.comparators[0])
+            if left is missing or right is missing:
+                return False
+            try:
+                return bool(ops[type(node.ops[0])](left, right))
+            except (KeyError, TypeError):
+                return False
+        if isinstance(node, ast.Attribute):          # a bare field: is it set?
+            v = val(node)
+            return v is not missing and bool(v)
+        return False
+
+    try:
+        return ev(ast.parse(cond, mode="eval").body)
+    except (SyntaxError, ValueError):
+        return False
 
 
 def main() -> int:
@@ -124,14 +152,19 @@ def main() -> int:
             continue
         yields = set((a.get("yields") or {}).keys())
         human = is_human(a)
+        # A seat with a reply_reader also fills the yields it declares, read
+        # from what the person wrote.
+        read = yields if human and a.get("reply_reader") else set()
         for cc in a.get("can_call") or []:
             if not isinstance(cc, dict) or not cc.get("condition"):
                 continue
             for ref in COND_RE.findall(str(cc["condition"])):
-                if human and ref not in HUMAN_META:
+                if human and ref not in HUMAN_META and ref not in read:
                     err(f"{n}→{cc.get('agent')}: human gate condition uses "
-                        f"'{ref}' — human responses only deliver "
-                        f"{sorted(HUMAN_META)[:3]}... (use human_message)")
+                        f"'{ref}' — a seat only delivers "
+                        f"{sorted(HUMAN_META)[:3]}... plus the yields its "
+                        f"reply_reader fills (add a reply_reader, or use "
+                        f"human_message)")
                 elif not human and ref not in yields and ref not in HUMAN_META:
                     err(f"{n}→{cc.get('agent')}: condition uses '{ref}' "
                         f"which is not in {n}'s yields")
@@ -162,14 +195,23 @@ def main() -> int:
             continue
         edges = [cc for cc in a.get("can_call") or [] if isinstance(cc, dict)]
         fr = a.get("fallback_response") or {}
-        msg = str(fr.get("message", ""))
-        if not edges or not fr or not msg:
+        if not edges or not fr:
             continue
-        if not any(not cc.get("condition")
-                   or cond_fires_for_message(str(cc["condition"]), msg)
-                   for cc in edges):
-            err(f"{n}: timeout fallback message {msg!r} matches no route — "
-                f"an unanswered approval would silently kill the flow")
+        # The fallback's keys reach the conditions as the reply's fields, plus
+        # from_agent: the agent that asked (2.4.528). Check it for each asker.
+        values = dict(fr)
+        if "message" in values and "human_message" not in values:
+            values["human_message"] = values["message"]
+        askers = [x for x, b in agents.items() if isinstance(b, dict)
+                  and any(isinstance(cc, dict) and cc.get("agent") == n
+                          for cc in b.get("can_call") or [])] or [None]
+        for asker in askers:
+            v = dict(values, from_agent=asker) if asker else values
+            if not any(str(cc.get("condition") or "always").strip().lower() in ("always", "true")
+                       or cond_fires_for_values(str(cc["condition"]), v)
+                       for cc in edges):
+                err(f"{n}: timeout fallback {fr!r} (asked by {asker}) matches no "
+                    f"route — an unanswered approval would silently kill the flow")
 
     # 6. cron shape
     for n, a in agents.items():
